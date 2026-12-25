@@ -1,0 +1,124 @@
+name: Check Upstream Non-Rule Updates
+
+on:
+  schedule:
+    # Daily at 04:15 CST (20:15 UTC)
+    - cron: "15 20 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Check upstream commits outside rules/
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const UPSTREAM_OWNER = "FrexCheat";
+            const UPSTREAM_REPO = "my-proxy-hub";
+            const BASELINE_SHA = "e3dd8ec22a2f12f3a3d0b47d1680f21825093187";
+            const ISSUE_TITLE = "[upstream] 上游非规则改动提醒";
+            const SHA_RE = /<!--\s*last-sha:\s*([0-9a-f]{40})\s*-->/;
+
+            const issues = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: "all",
+              sort: "created",
+              direction: "desc",
+              per_page: 50,
+            });
+            const matching = issues.data.filter((i) => !i.pull_request && i.title === ISSUE_TITLE);
+            const openIssue = matching.find((i) => i.state === "open");
+            const latestIssue = matching[0];
+            const lastSha = latestIssue?.body?.match(SHA_RE)?.[1] || BASELINE_SHA;
+
+            const commitsRes = await github.rest.repos.listCommits({
+              owner: UPSTREAM_OWNER,
+              repo: UPSTREAM_REPO,
+              sha: "main",
+              per_page: 30,
+            });
+
+            const fresh = [];
+            for (const c of commitsRes.data) {
+              if (c.sha === lastSha) break;
+              fresh.push(c);
+            }
+            if (fresh.length === 0) {
+              core.info(`No new upstream commits since ${lastSha.slice(0, 7)}.`);
+              return;
+            }
+
+            const nonRuleCommits = [];
+            for (const c of fresh) {
+              const detail = await github.rest.repos.getCommit({
+                owner: UPSTREAM_OWNER,
+                repo: UPSTREAM_REPO,
+                ref: c.sha,
+              });
+              const nonRuleFiles = (detail.data.files || [])
+                .map((f) => f.filename)
+                .filter((name) => !name.startsWith("rules/"));
+              if (nonRuleFiles.length > 0) {
+                nonRuleCommits.push({
+                  sha: c.sha,
+                  shortSha: c.sha.slice(0, 7),
+                  date: c.commit.author?.date?.slice(0, 10) || "",
+                  message: (c.commit.message || "").split("\n")[0],
+                  url: c.html_url,
+                  files: nonRuleFiles,
+                });
+              }
+            }
+
+            if (nonRuleCommits.length === 0) {
+              core.info(`Checked ${fresh.length} new upstream commit(s): rules/ only, skipping issue.`);
+              return;
+            }
+
+            const newestSha = fresh[0].sha;
+            const marker = `<!-- last-sha: ${newestSha} -->`;
+            const lines = nonRuleCommits.map((c) => {
+              const preview = c.files.slice(0, 8).map((f) => `\`${f}\``).join(", ");
+              const extra = c.files.length > 8 ? ` 等共 ${c.files.length} 个文件` : "";
+              return `- [\`${c.shortSha}\`](${c.url}) (${c.date}) ${c.message}\n  - 涉及文件：${preview}${extra}`;
+            });
+            const section = [
+              `检测到 \`${UPSTREAM_OWNER}/${UPSTREAM_REPO}\` 有 **${nonRuleCommits.length}** 条非 \`rules/\` 新提交（请人工评估后再按需吸收，**勿直接 merge**）：`,
+              "",
+              ...lines,
+            ].join("\n");
+
+            if (openIssue) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: openIssue.number,
+                body: section,
+              });
+              const updatedBody = SHA_RE.test(openIssue.body || "")
+                ? openIssue.body.replace(SHA_RE, marker)
+                : `${marker}\n\n${openIssue.body || ""}`;
+              await github.rest.issues.update({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: openIssue.number,
+                body: updatedBody,
+              });
+              core.info(`Updated open tracking issue #${openIssue.number}.`);
+            } else {
+              const created = await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title: ISSUE_TITLE,
+                body: `${marker}\n\n${section}`,
+              });
+              core.info(`Created tracking issue #${created.data.number}.`);
+            }

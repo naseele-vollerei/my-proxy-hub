@@ -1,0 +1,76 @@
+name: Update Mihomo Rules
+
+on:
+  schedule:
+    # Daily at 04:00 CST (20:00 UTC)
+    - cron: "0 20 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-rules
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Cache mihomo binary
+        uses: actions/cache@v4
+        with:
+          path: tools/mihomo
+          key: mihomo-${{ runner.os }}-${{ hashFiles('tools/mihomo.version') }}
+
+      - name: Setup mihomo binary
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bun run setup-tools
+
+      - name: Download upstream rules (with retry)
+        run: |
+          for i in 1 2 3; do
+            echo "download attempt $i..."
+            if bun run download; then
+              exit 0
+            fi
+            sleep 5
+          done
+          exit 1
+
+      - name: Build Mihomo rule sets
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bun run build
+
+      - name: Sanity check
+        run: |
+          bun test
+          if [ -d "rules/shadowrocket" ]; then
+            echo "unexpected rules/shadowrocket directory found"
+            exit 1
+          fi
+
+      - name: Commit and push updated rules
+        run: |
+          if [ -z "$(git status --porcelain rules/)" ]; then
+            echo "No rule changes detected."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add rules/
+          git commit -m "chore: rules update"
+          git push
