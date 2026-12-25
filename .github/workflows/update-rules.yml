@@ -20,7 +20,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -29,7 +29,7 @@ jobs:
         run: bun install --frozen-lockfile
 
       - name: Cache mihomo binary
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: tools/mihomo
           key: mihomo-${{ runner.os }}-${{ hashFiles('tools/mihomo.version') }}
