@@ -76,7 +76,60 @@ const proxiesReject = ["REJECT", "REJECT-DROP", "PASS"];
  *   isIpAddress("example.com")      → false
  */
 function isIpAddress(server) {
-  return /^\d{1,3}(\.\d{1,3}){3}$/.test(server) || server.includes(":");
+  if (typeof server !== "string") return false;
+  const value = server.trim();
+  if (value.length === 0) return false;
+
+  const isIpv4 = (str) => {
+    const octets = str.split(".");
+    return octets.length === 4 && octets.every((octet) => /^(?:0|[1-9]\d{0,2})$/.test(octet) && Number(octet) <= 255);
+  };
+
+  if (isIpv4(value)) return true;
+
+  let candidate = value;
+  if (candidate.startsWith("[") && candidate.endsWith("]")) {
+    candidate = candidate.slice(1, -1);
+  }
+  const zoneIndex = candidate.indexOf("%");
+  if (zoneIndex !== -1) {
+    const zone = candidate.slice(zoneIndex + 1);
+    if (zone.length === 0 || /[\s%]/.test(zone)) return false;
+    candidate = candidate.slice(0, zoneIndex);
+  }
+  if (!candidate.includes(":")) return false;
+
+  const sections = candidate.split("::");
+  if (sections.length > 2) return false;
+
+  const countGroups = (section, allowIpv4Tail) => {
+    if (section.length === 0) return 0;
+
+    const tokens = section.split(":");
+    let groups = 0;
+
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i];
+      if (i === tokens.length - 1 && allowIpv4Tail && token.includes(".")) {
+        if (!isIpv4(token)) return null;
+        groups += 2;
+      } else if (/^[0-9a-fA-F]{1,4}$/.test(token)) {
+        groups += 1;
+      } else {
+        return null;
+      }
+    }
+
+    return groups;
+  };
+
+  if (sections.length === 2) {
+    const headGroups = countGroups(sections[0], false);
+    const tailGroups = countGroups(sections[1], true);
+    return headGroups !== null && tailGroups !== null && headGroups + tailGroups <= 7;
+  }
+
+  return countGroups(candidate, true) === 8;
 }
 
 /**
@@ -175,12 +228,30 @@ function parseListenValue(listenValue) {
  * 回环地址：127.0.0.0/8、::1、::ffff:127.0.0.1、localhost
  */
 function isLoopbackHost(host) {
-  return (
-    host === "localhost" ||
-    host === "::1" ||
-    host === "::ffff:127.0.0.1" ||
-    /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)
-  );
+  if (host === "localhost") return true;
+
+  const isLoopbackIpv4 = (address) => address.startsWith("127.") && isIpAddress(address);
+  if (isLoopbackIpv4(host)) return true;
+  if (!host.includes(":")) return false;
+
+  const zoneIndex = host.indexOf("%");
+  if (zoneIndex !== -1) {
+    if (zoneIndex === host.length - 1) return false;
+    host = host.slice(0, zoneIndex);
+  }
+
+  const lastColon = host.lastIndexOf(":");
+  const tail = host.slice(lastColon + 1);
+  let normalized = host;
+  if (tail.includes(".")) {
+    if (!isLoopbackIpv4(tail)) return false;
+    const octets = tail.split(".").map(Number);
+    const hexTail = `${((octets[0] << 8) | octets[1]).toString(16)}:${((octets[2] << 8) | octets[3]).toString(16)}`;
+    normalized = `${host.slice(0, lastColon + 1)}${hexTail}`;
+  }
+
+  normalized = canonicalIp(normalized);
+  return normalized === "::1" || /^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(normalized);
 }
 
 /**
@@ -486,6 +557,11 @@ function buildRuleProviders() {
       ...ruleProviderCommonDomain,
       url: `${ruleSetBaseUrl}domain/fakeip-filter.mrs`,
       path: "./ruleset/fakeip-filter.mrs",
+    },
+    connectivity_check: {
+      ...ruleProviderCommonDomain,
+      url: `${ruleSetBaseUrl}domain/connectivity-check.mrs`,
+      path: "./ruleset/connectivity-check.mrs",
     },
     category_ads: {
       ...ruleProviderCommonDomain,
@@ -1040,7 +1116,7 @@ function main(config) {
     enable: true,
     listen: "127.0.0.1:1053",
     ipv6: false,
-    "prefer-h3": true,
+    "prefer-h3": false,
     "use-hosts": true,
     "use-system-hosts": true,
     "respect-rules": false,
@@ -1062,6 +1138,7 @@ function main(config) {
         "rule-set:cn-all",
         "rule-set:private",
         "rule-set:googlefcm",
+        "rule-set:connectivity_check",
         "rule-set:fakeip_filter",
         ...proxyFakeIpFilter,
       ]),
